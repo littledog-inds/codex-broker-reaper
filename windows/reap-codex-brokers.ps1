@@ -49,19 +49,26 @@ if (-not ([System.Management.Automation.PSTypeName]'CodexReaper.NativeArgs').Typ
 }
 
 $script:logWriteFailed = $false
+$script:LogFilePath = $LogPath
+if ($DryRun) {
+    Write-Verbose 'Explicit -DryRun specified (report-only default).'
+}
 
 function Write-LogLine {
-    param([string]$Message)
+    param(
+        [string]$Message,
+        [string]$Path = $script:LogFilePath
+    )
     Write-Output $Message
-    if ($LogPath) {
+    if ($Path) {
         try {
-            $dir = Split-Path -Parent $LogPath
+            $dir = Split-Path -Parent $Path
             if ($dir -and -not (Test-Path -LiteralPath $dir)) {
                 New-Item -ItemType Directory -Force -Path $dir | Out-Null
             }
-            Add-Content -LiteralPath $LogPath -Value $Message -Encoding UTF8 -ErrorAction Stop
+            Add-Content -LiteralPath $Path -Value $Message -Encoding UTF8 -ErrorAction Stop
         } catch {
-            [Console]::Error.WriteLine("ERROR: Failed to write log '$LogPath': $($_.Exception.Message)")
+            [Console]::Error.WriteLine("ERROR: Failed to write log '$Path': $($_.Exception.Message)")
             $script:logWriteFailed = $true
         }
     }
@@ -135,7 +142,7 @@ function Test-ParentGone {
     return $false
 }
 
-function Get-AllDescendants {
+function Get-ProcessDescendant {
     param(
         [int]$RootPid,
         [hashtable]$AllByPid,
@@ -240,7 +247,7 @@ foreach ($cand in $candidates) {
         if (-not (Test-OwnedByCurrentUser -CimProc $b1 -CurrentSid $currentSid)) { continue }
         if (-not (Test-ParentGone -Proc $b1 -AllByPid $snap1.ByPid)) { continue }
 
-        $desc1 = Get-AllDescendants -RootPid $cand.Pid -AllByPid $snap1.ByPid -AllProcs $snap1.All
+        $desc1 = Get-ProcessDescendant -RootPid $cand.Pid -AllByPid $snap1.ByPid -AllProcs $snap1.All
         if ($desc1.Incomplete) { continue }
         $kids1 = @($desc1.Descendants)
         $foreignChild = $false
@@ -290,7 +297,7 @@ foreach ($cand in $candidates) {
         if (-not $snap2.ByPid.ContainsKey($cand.Pid) -or $snap2.ByPid[$cand.Pid].CreationDate -ne $cand.CreationDate) {
             continue
         }
-        $desc2 = Get-AllDescendants -RootPid $cand.Pid -AllByPid $snap2.ByPid -AllProcs $snap2.All
+        $desc2 = Get-ProcessDescendant -RootPid $cand.Pid -AllByPid $snap2.ByPid -AllProcs $snap2.All
         if ($desc2.Incomplete) { continue }
         $kids2 = @($desc2.Descendants)
         $tree2 = @{}
@@ -323,7 +330,11 @@ foreach ($cand in $candidates) {
         $reported++
     } finally {
         foreach ($h in $handles.Values) {
-            try { $h.Dispose() } catch {}
+            try {
+                $h.Dispose()
+            } catch {
+                Write-Verbose "Ignoring process handle dispose error: $($_.Exception.Message)"
+            }
         }
     }
 }
