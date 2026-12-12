@@ -1,0 +1,6 @@
+[Unit]
+Description=Reap or report stale detached openai-codex app-server-broker.mjs processes
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/env python3 %h/.local/bin/reap-codex-brokers.py
