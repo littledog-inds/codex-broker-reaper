@@ -64,7 +64,7 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 | **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Draft — needs live test against a leaked Linux broker | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
 | **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Draft — PS 5.1 & 7 dry-run verified | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
 | **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Planned (tracked separately) | Open | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
-| **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint | Planned | Open | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
+| **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint, zizmor | Active | Enabled (`ci.yml`) | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
 
 ## Safety guards (fail-closed)
 
