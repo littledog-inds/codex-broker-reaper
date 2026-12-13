@@ -63,25 +63,32 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 | **macOS** | `LaunchAgent` (`com.local.codex-broker-reaper`) | **Report-only** detector & scheduled monitor | Verified live on Apple Silicon macOS | [#4](https://github.com/littledog-inds/codex-broker-reaper/issues/4) |
 | **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Draft — needs live test against a leaked Linux broker | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
 | **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Draft — PS 5.1 & 7 dry-run verified | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
-| **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Planned (tracked separately) | Open | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
+| **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Available (`--apply --best-effort-shutdown`; Linux-only `--force-kill`, host PID namespace required) | Verified (unit tests) | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
 | **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint, zizmor | Active | Enabled (`ci.yml`) | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
 
 ## Safety guards (fail-closed)
 
-1. **Report-only by default (v0.1):** inspects processes and logs verified idle broker candidates without sending signals or modifying `openai-codex` state files. Safe opt-in shutdown (including retiring the matching `broker.json` PID record so a later `SessionEnd` never signals a recycled PID group) is tracked in [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5).
+1. **Report-only by default:** scheduled LaunchAgents, systemd timers, and Task Scheduler jobs run strictly report-only without sending signals or modifying `openai-codex` state files. Manual opt-in shutdown (`--apply --best-effort-shutdown`, macOS/Linux) checks that zero live Claude Code sessions or `SessionEnd` hooks are running, verifies peer identity (`LOCAL_PEERPID`/`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux + kernel start key) and explicit JSON-RPC `broker/shutdown` acknowledgement, pins the matching workspace `broker.json` inode, and durably neutralizes `pid: null` before sending shutdown (keeping `endpoint` and `logFile`/`pidFile`/`sessionDir` intact during Phase 1, then clearing `endpoint: null` and removing stale deletion paths once the broker is confirmed dead and its socket is gone). Because process scans are point-in-time snapshots and `openai/codex-plugin-cc v1.0.6` does not lock `broker.json` or provide an atomic shutdown-if-idle RPC, operators must keep Claude Code sessions closed until `--apply` exits.
 2. **Current user only:** inspects only brokers owned by the invoking user; skips any broker whose process tree includes a descendant owned by another UID (or restricted Linux `/proc` `hidepid>0`).
-3. **Exact broker invocation:** parses the OS argument vector (`KERN_PROCARGS2` on macOS, `/proc/<pid>/cmdline` on Linux, native `CommandLineToArgvW` + `node.exe` image check on Windows) and matches only `node` running `.../openai-codex/.../scripts/app-server-broker.mjs serve`.
+3. **Exact broker invocation:** parses the OS argument vector (`KERN_PROCARGS2` on macOS, `/proc/<pid>/cmdline` on Linux, native `CommandLineToArgvW` + `node.exe` image check on Windows) and matches only verified Node executables running `.../openai-codex/.../scripts/app-server-broker.mjs serve`.
 4. **Detached / orphaned only:** requires `PPID 1` (macOS/Linux), exact `systemd --user` (Linux), or an exited/recycled parent PID checked against the unfiltered OS process table in UTC (Windows).
-5. **Live Claude Code session veto (macOS/Linux):** skips candidates whenever any live Claude Code session (`claude`, versioned `~/.local/share/claude/versions/*`, or Node `@anthropic-ai/claude-code`) owned by the user is active — or if any live non-zombie userspace process cannot be inspected.
-6. **Socket & whole-tree idle check:** verifies zero connected/queued Unix socket clients (`PROC_PIDFDSOCKETINFO` `soi_qlen` + `lsof` kernel socketpair peer correlation on macOS; `ss -xp` on Linux) and `< 50ms` cumulative CPU delta over 1 second (integer nanoseconds / ticks) across the broker and every descendant.
+5. **Live Claude Code session & standalone Codex veto (macOS/Linux):** skips candidates whenever any live Claude Code session (`claude`, versioned `~/.local/share/claude/versions/*`, or Node `@anthropic-ai/claude-code`) owned by the user is active, whenever any live non-zombie userspace process cannot be inspected, or whenever any descendant in the broker tree is a protected standalone Codex invocation (`codex exec`, interactive `codex` TUI, etc.).
+6. **Socket & whole-tree idle check (macOS/Linux):** verifies zero connected/queued Unix socket clients (`PROC_PIDFDSOCKETINFO` `soi_qlen` + `lsof` kernel socketpair peer correlation on macOS; exact-field `ss -xp` on Linux) and `< 50ms` cumulative CPU delta over 1 second (integer nanoseconds / ticks) across the broker and every descendant. *(Windows currently verifies process-tree CPU idleness only; named-pipe client detection is tracked in [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2).)*
+7. **Pinned-only Linux escalation (`--force-kill`):** never signals unpinned PIDs; `--force-kill` is Linux-only, pins the entire tree via `os.pidfd_open()` before sending `broker/shutdown`, requires explicit RPC acknowledgement first, and re-verifies every safety precondition before both `SIGTERM` and `SIGKILL`.
 
 ## Usage
 
 ### Run a one-off check
 
 ```bash
-# macOS / Linux (Python 3.9+, stdlib only — report-only)
+# macOS / Linux (Python 3.9+, stdlib only — report-only by default)
 python3 scripts/reap-codex-brokers.py --dry-run
+
+# Manual opt-in graceful shutdown (only when zero Claude Code sessions are open)
+python3 scripts/reap-codex-brokers.py --apply --best-effort-shutdown
+
+# Linux-only: optional pidfd escalation if a broker hangs after acknowledging broker/shutdown
+python3 scripts/reap-codex-brokers.py --apply --best-effort-shutdown --force-kill
 ```
 
 ```powershell
