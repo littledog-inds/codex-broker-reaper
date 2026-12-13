@@ -1,15 +1,16 @@
 ﻿<#
 .SYNOPSIS
-    Draft Windows report-only detector for detached openai-codex app-server-broker.mjs candidates.
+    Windows report-only detector for detached openai-codex app-server-broker.mjs candidates.
 
 .DESCRIPTION
     Finds detached node.exe processes owned by the current user running
     openai-codex app-server-broker.mjs serve older than -MinAgeSeconds (default: 14400 = 4h)
     whose parent process has exited and whose whole process tree is idle.
 
-    Status: REPORT-ONLY DRAFT (tracked in GitHub issue #2).
-    Because this script does not yet verify live Claude sessions or external named-pipe
-    clients, it reports matches strictly as unverified idle candidates without terminating them.
+    Status: REPORT-ONLY (verified on Windows PowerShell 5.1 and PowerShell 7+).
+    Because Windows lacks a passive, PID-attributed user-mode named-pipe client check and this
+    script does not verify live Claude Code sessions, it reports matches strictly as unverified
+    idle candidates without terminating them.
 #>
 [CmdletBinding()]
 param(

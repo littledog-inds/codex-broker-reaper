@@ -62,7 +62,7 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 | --- | --- | --- | --- | --- |
 | **macOS** | `LaunchAgent` (`com.local.codex-broker-reaper`) | **Report-only** detector & scheduled monitor | Verified live on Apple Silicon macOS | [#4](https://github.com/littledog-inds/codex-broker-reaper/issues/4) |
 | **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Verified live on Ubuntu 26.04 (WSL2 `systemd --user`) | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
-| **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Draft — PS 5.1 & 7 dry-run verified | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
+| **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Verified live on Windows (PS 5.1 & PS 7) | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
 | **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Available (`--apply --best-effort-shutdown`; Linux-only `--force-kill`, host PID namespace required) | Verified (unit tests) | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
 | **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint, zizmor | Active | Enabled (`ci.yml`) | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
 
@@ -73,7 +73,7 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 3. **Exact broker invocation:** parses the OS argument vector (`KERN_PROCARGS2` on macOS, `/proc/<pid>/cmdline` on Linux, native `CommandLineToArgvW` + `node.exe` image check on Windows) and matches only verified Node executables running `.../openai-codex/.../scripts/app-server-broker.mjs serve`.
 4. **Detached / orphaned only:** requires `PPID 1` (macOS/Linux), exact `systemd --user` (Linux), or an exited/recycled parent PID checked against the unfiltered OS process table in UTC (Windows).
 5. **Live Claude Code session & standalone Codex veto (macOS/Linux):** skips candidates whenever any live Claude Code session (`claude`, versioned `~/.local/share/claude/versions/*`, or Node `@anthropic-ai/claude-code`) owned by the user is active, whenever any live non-zombie userspace process cannot be inspected, or whenever any descendant in the broker tree is a protected standalone Codex invocation (`codex exec`, interactive `codex` TUI, etc.).
-6. **Socket & whole-tree idle check (macOS/Linux):** verifies zero connected/queued Unix socket clients (`PROC_PIDFDSOCKETINFO` `soi_qlen` + `lsof` kernel socketpair peer correlation on macOS; exact-field `ss -xp` on Linux) and `< 50ms` cumulative CPU delta over 1 second (integer nanoseconds / ticks) across the broker and every descendant. *(Windows currently verifies process-tree CPU idleness only; named-pipe client detection is tracked in [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2).)*
+6. **Socket & whole-tree idle check (macOS/Linux):** verifies zero connected/queued Unix socket clients (`PROC_PIDFDSOCKETINFO` `soi_qlen` + `lsof` kernel socketpair peer correlation on macOS; exact-field `ss -xp` on Linux) and `< 50ms` cumulative CPU delta over 1 second (integer nanoseconds / ticks) across the broker and every descendant. *(Windows verifies process-tree CPU idleness only and stays report-only: passive NPFS directory queries report total pipe instances including libuv's internal listening backlog without server/client PIDs, while opening the pipe triggers an active server accept.)*
 7. **Pinned-only Linux escalation (`--force-kill`):** never signals unpinned PIDs; `--force-kill` is Linux-only, pins the entire tree via `os.pidfd_open()` before sending `broker/shutdown`, requires explicit RPC acknowledgement first, and re-verifies every safety precondition before both `SIGTERM` and `SIGKILL`.
 
 ## Usage
@@ -123,7 +123,7 @@ journalctl --user -u codex-broker-reaper.service -n 20
 ./linux/uninstall.sh
 ```
 
-### Windows (Task Scheduler, draft — report-only)
+### Windows (Task Scheduler, report-only every 30 minutes)
 
 ```powershell
 .\windows\install.ps1
