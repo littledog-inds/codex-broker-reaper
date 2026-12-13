@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Draft per-user Windows Task Scheduler installer for codex-broker-reaper (report-only).
+    Per-user Windows Task Scheduler installer for codex-broker-reaper (report-only).
     Compatible with Windows PowerShell 5.1 and PowerShell 7+.
 #>
 [CmdletBinding()]

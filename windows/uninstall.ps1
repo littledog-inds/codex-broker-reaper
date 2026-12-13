@@ -21,7 +21,15 @@ try {
 }
 
 if ($existing) {
-    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+    try {
+        Disable-ScheduledTask -TaskName $taskName -ErrorAction Stop | Out-Null
+        Stop-ScheduledTask -TaskName $taskName -ErrorAction Stop
+        Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction Stop
+    } catch {
+        if ($_.CategoryInfo.Category -ne [System.Management.Automation.ErrorCategory]::ObjectNotFound) {
+            throw
+        }
+    }
 }
 
 if (Test-Path -LiteralPath $scriptDst) {
