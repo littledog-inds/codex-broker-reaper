@@ -58,9 +58,14 @@ PROC_PIDTBSDINFO = 3
 PROC_PIDFDSOCKETINFO = 3
 MACOS_SZOMB = 5
 MACOS_SOCKET_FDINFO_SIZE = 792
+MACOS_SOI_PCB_OFFSET = 168  # uint64 soi_pcb (matches lsof DEVICE address)
 MACOS_SOI_TYPE_OFFSET = 176
 MACOS_SOI_FAMILY_OFFSET = 184
 MACOS_SOI_QLEN_OFFSET = 194  # uint16 soi_qlen, uint16 soi_incqlen, uint16 soi_qlimit
+MACOS_UNSI_CONN_PCB_OFFSET = 272  # uint64 unsi_conn_pcb (peer AF_UNIX soi_pcb)
+MACOS_KINFO_PROC_SIZE = 648  # 64-bit Darwin struct kinfo_proc
+MACOS_KINFO_PSTAT_OFFSET = 36  # uint8 kp_proc.p_stat (MACOS_SZOMB == 5)
+MACOS_KINFO_PID_OFFSET = 40  # int32 kp_proc.p_pid
 MACOS_RUSAGE_INFO_V4 = 4
 MACOS_RUSAGE_V4_SIZE = 296
 MACOS_RI_USER_OFFSET = 16
@@ -278,19 +283,94 @@ def get_macos_proc_path(pid: int):
     return buf.raw[:ret].decode("utf-8", errors="surrogateescape")
 
 
-def get_macos_listener_qlen(pid: int, fd_num: int):
-    """Return (soi_qlen, soi_incqlen) for a listening AF_UNIX stream socket via PROC_PIDFDSOCKETINFO."""
+MACOS_CS_OPS_STATUS = 0
+MACOS_CS_OPS_IDENTITY = 11
+MACOS_CS_OPS_TEAMID = 14
+MACOS_CS_VALID = 0x00000001
+MACOS_CS_ADHOC = 0x00000002
+MACOS_CS_LINKER_SIGNED = 0x00020000
+MACOS_CS_PLATFORM_BINARY = 0x04000000
+MACOS_ANTHROPIC_TEAM_ID = "Q6L2SF6YDW"
+
+
+def _get_macos_codesign_info(pid: int):
+    """Return (status_flags, signing_id, team_id_or_None) from XNU csops(), or None on failure."""
+    try:
+        _, libsys, _ = _get_macos_libs()
+        csops = libsys.csops
+        csops.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
+        csops.restype = ctypes.c_int
+        st_val = ctypes.c_uint32(0)
+        if csops(pid, MACOS_CS_OPS_STATUS, ctypes.byref(st_val), ctypes.sizeof(st_val)) != 0:
+            return None
+
+        def _read_blob_str(op: int):
+            buf = ctypes.create_string_buffer(1024)
+            if csops(pid, op, buf, len(buf)) != 0:
+                return None
+            _, length = struct.unpack_from(">II", buf.raw, 0)
+            if length < 9 or length > len(buf):
+                return None
+            val = buf.raw[8:length].split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+            return val or None
+
+        ident = _read_blob_str(MACOS_CS_OPS_IDENTITY)
+        if not ident:
+            return None
+        team = _read_blob_str(MACOS_CS_OPS_TEAMID)
+        return (int(st_val.value), ident, team)
+    except Exception:
+        return None
+
+
+def _inspect_macos_unix_stream_fd(pid: int, fd_num: int) -> tuple:
+    """Inspect a macOS FD via PROC_PIDFDSOCKETINFO.
+
+    Returns:
+      ('listener', (soi_qlen, soi_incqlen), soi_pcb, unsi_conn_pcb) for a verified listening AF_UNIX stream,
+      ('connected', (0, 0), soi_pcb, unsi_conn_pcb) for a verified non-listening AF_UNIX stream (soi_qlimit == 0),
+      ('error', None, 0, 0) if proc_pidfdinfo fails or the FD is not an AF_UNIX stream socket.
+    """
     libproc, _, _ = _get_macos_libs()
     buf = ctypes.create_string_buffer(MACOS_SOCKET_FDINFO_SIZE)
     if libproc.proc_pidfdinfo(pid, fd_num, PROC_PIDFDSOCKETINFO, buf, MACOS_SOCKET_FDINFO_SIZE) != MACOS_SOCKET_FDINFO_SIZE:
-        return None
+        return ("error", None, 0, 0)
     raw = buf.raw
+    soi_pcb = struct.unpack_from("@Q", raw, MACOS_SOI_PCB_OFFSET)[0]
     soi_type = struct.unpack_from("@i", raw, MACOS_SOI_TYPE_OFFSET)[0]
     soi_family = struct.unpack_from("@i", raw, MACOS_SOI_FAMILY_OFFSET)[0]
     soi_qlen, soi_incqlen, soi_qlimit = struct.unpack_from("@HHH", raw, MACOS_SOI_QLEN_OFFSET)
-    if soi_family != socket.AF_UNIX or soi_type != socket.SOCK_STREAM or soi_qlimit == 0:
+    unsi_conn_pcb = struct.unpack_from("@Q", raw, MACOS_UNSI_CONN_PCB_OFFSET)[0]
+    if soi_family != socket.AF_UNIX or soi_type != socket.SOCK_STREAM:
+        return ("error", None, 0, 0)
+    if soi_qlimit == 0:
+        return ("connected", (0, 0), soi_pcb, unsi_conn_pcb)
+    return ("listener", (soi_qlen, soi_incqlen), soi_pcb, unsi_conn_pcb)
+
+
+def get_macos_listener_qlen(pid: int, fd_num: int):
+    """Return (soi_qlen, soi_incqlen) for a listening AF_UNIX stream socket via PROC_PIDFDSOCKETINFO."""
+    kind, qinfo, _, _ = _inspect_macos_unix_stream_fd(pid, fd_num)
+    return qinfo if kind == "listener" else None
+
+
+def _get_macos_kinfo_pstat(pid: int):
+    """Return kp_proc.p_stat via in-process sysctl(KERN_PROC_PID) on 64-bit macOS, or None."""
+    try:
+        _, libsys, _ = _get_macos_libs()
+        mib = (ctypes.c_int * 4)(1, 14, 1, pid)  # CTL_KERN=1, KERN_PROC=14, KERN_PROC_PID=1
+        size = ctypes.c_size_t(MACOS_KINFO_PROC_SIZE)
+        buf = ctypes.create_string_buffer(MACOS_KINFO_PROC_SIZE)
+        if libsys.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0:
+            return None
+        if size.value != MACOS_KINFO_PROC_SIZE:
+            return None
+        kp_pid = struct.unpack_from("@i", buf.raw, MACOS_KINFO_PID_OFFSET)[0]
+        if kp_pid != pid:
+            return None
+        return int(buf.raw[MACOS_KINFO_PSTAT_OFFSET])
+    except Exception:
         return None
-    return (soi_qlen, soi_incqlen)
 
 
 def get_linux_proc_info(pid: int):
@@ -404,20 +484,43 @@ def _parse_macos_procargs2(data: bytes, include_env: bool = False):
     return (argv, env)
 
 
-def _read_macos_procargs2(pid: int, include_env: bool = False):
-    """Return (argv, env_dict) from KERN_PROCARGS2 on macOS, or (None, {})."""
+def _parse_macos_procargs2_exec_path(data: bytes):
+    """Extract kernel-recorded exec_path at offset 4 of a raw KERN_PROCARGS2 buffer."""
+    if not data or len(data) < 5:
+        return None
+    end = data.find(b"\x00", 4)
+    if end <= 4:
+        return None
+    path = data[4:end].decode("utf-8", errors="surrogateescape")
+    return path or None
+
+
+def _read_macos_procargs2_raw(pid: int):
+    """Return raw KERN_PROCARGS2 bytes on macOS, or None."""
     try:
         _, libsys, _ = _get_macos_libs()
         mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN=1, KERN_PROCARGS2=49
         size = ctypes.c_size_t(0)
         if libsys.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
-            return (None, {})
+            return None
         buf = ctypes.create_string_buffer(size.value)
         if libsys.sysctl(mib, 3, buf, ctypes.byref(size), None, 0) != 0:
-            return (None, {})
-        return _parse_macos_procargs2(buf.raw[: size.value], include_env=include_env)
+            return None
+        return buf.raw[: size.value]
     except Exception:
+        return None
+
+
+def _read_macos_procargs2_exec_path(pid: int):
+    return _parse_macos_procargs2_exec_path(_read_macos_procargs2_raw(pid))
+
+
+def _read_macos_procargs2(pid: int, include_env: bool = False):
+    """Return (argv, env_dict) from KERN_PROCARGS2 on macOS, or (None, {})."""
+    raw = _read_macos_procargs2_raw(pid)
+    if raw is None:
         return (None, {})
+    return _parse_macos_procargs2(raw, include_env=include_env)
 
 
 def get_process_argv(pid: int):
@@ -584,7 +687,14 @@ def is_zombie(pid: int) -> bool:
             return False
         return False
     if system == "Darwin":
-        return get_macos_bsd_status(pid) == MACOS_SZOMB
+        st = get_macos_bsd_status(pid)
+        if st == MACOS_SZOMB:
+            return True
+        if st is None:
+            # On macOS XNU, proc_pidinfo(PROC_PIDTBSDINFO) returns 0 for zombie processes;
+            # query kp_proc.p_stat directly via in-process sysctl(KERN_PROC_PID) (no subprocess).
+            return _get_macos_kinfo_pstat(pid) == MACOS_SZOMB
+        return False
     return False
 
 
@@ -871,6 +981,70 @@ def _is_linux_non_dumpable_system_proc(
     return False
 
 
+# Positively identified non-runtime macOS binaries that routinely auto-update in place
+# (leaving running instances with proc_pidpath() == ENOENT while XNU retains their code signature).
+# Maps (Apple Developer Team ID, signing identifier) -> allowed launch-path basenames (None = any non-runtime).
+_MACOS_KNOWN_NON_RUNTIME_SIGNATURES = {
+    ("MXGJJ98X76", "com.valvesoftware.steam"): frozenset({"ipcserver", "steam_osx"}),
+    ("EQHXZ8M8AV", "cli"): frozenset({"agy"}),
+}
+_MACOS_APPLE_INTERPRETER_TOKENS = (
+    "sh", "bash", "zsh", "csh", "tcsh", "ksh", "python", "perl", "ruby", "osascript", "awk", "swift",
+)
+
+
+def _is_macos_verified_non_claude_unlinked_proc(pid: int, argv: list) -> bool:
+    """Return True iff XNU kernel csops() proves an unlinked macOS binary is a known non-runtime binary.
+
+    When a running macOS binary is replaced in place, proc_pidpath() returns ENOENT even though XNU
+    retains its immutable code-signing status, signing ID, and Apple Developer Team ID. Restrict
+    exemptions strictly to positively identified non-runtime binaries (never arbitrary third-party
+    signed runtimes such as Electron/Node wrappers) and verify ELECTRON_RUN_AS_NODE is absent.
+    """
+    if platform.system() != "Darwin":
+        return False
+    cs_info = _get_macos_codesign_info(pid)
+    if cs_info is None:
+        return False
+    status_flags, ident, team = cs_info
+    if (status_flags & MACOS_CS_VALID) == 0:
+        return False
+    if (status_flags & (MACOS_CS_ADHOC | MACOS_CS_LINKER_SIGNED)) != 0:
+        return False
+    ident_low = ident.lower()
+    if any(tok in ident_low for tok in ("claude", "anthropic", "node", "codex", "electron")):
+        return False
+    launch_path = _read_macos_procargs2_exec_path(pid)
+    if not launch_path:
+        return False
+    launch_base = os.path.basename(launch_path.replace("\\", "/")).lower()
+    if _is_native_claude_path(launch_path) or _is_node_executable(launch_base):
+        return False
+    allowed_bases = _MACOS_KNOWN_NON_RUNTIME_SIGNATURES.get((team, ident))
+    if allowed_bases is not None:
+        if launch_base not in allowed_bases:
+            return False
+    elif (status_flags & MACOS_CS_PLATFORM_BINARY) != 0 and ident.startswith("com.apple."):
+        tail = ident.rsplit(".", 1)[-1].lower()
+        if any(tok == tail or tok == launch_base for tok in _MACOS_APPLE_INTERPRETER_TOKENS):
+            return False
+    else:
+        return False
+    env = get_process_env(pid)
+    if env is None or env.get("ELECTRON_RUN_AS_NODE"):
+        return False
+    if is_claude_session_argv(argv, pid, exe_path=launch_path):
+        return False
+    for tok in argv:
+        norm_tok = tok.replace("\\", "/").lower()
+        if (
+            "/@anthropic-ai/claude-code/" in norm_tok
+            or os.path.basename(norm_tok) in _PLUGIN_ACTIVE_BASENAMES
+        ):
+            return False
+    return True
+
+
 def has_live_claude_session(euid: int, edges: list) -> tuple:
     edges = list(edges)
     ppid_map = {pid: ppid for pid, ppid, _ in edges}
@@ -888,6 +1062,13 @@ def has_live_claude_session(euid: int, edges: list) -> tuple:
         if not exe_path:
             if not is_pid_live(pid) or is_zombie(pid) or is_linux_kthread(pid):
                 continue
+            if platform.system() == "Darwin":
+                launch_path = _read_macos_procargs2_exec_path(pid) or ""
+                if is_claude_session_argv(argv, pid, exe_path=launch_path):
+                    return (True, f"live_claude_pid:{pid}")
+                if _is_macos_verified_non_claude_unlinked_proc(pid, argv):
+                    continue
+                return (True, f"uninspectable_live_exe:{pid}")
             if platform.system() == "Linux" and not systemd_main_pid_loaded:
                 systemd_main_pid = _get_linux_systemd_user_main_pid(euid)
                 systemd_main_pid_loaded = True
@@ -1273,18 +1454,61 @@ def check_socket_idle(
 
         if external_path_holder:
             return "busy"
-        listener_entries = [(fd_str, dev, name) for fd_str, dev, name in broker_fds if name == sock_path]
-        if len(listener_entries) == 0:
-            return "unknown"
-        if len(listener_entries) > 1:
-            return "busy"
 
         reaper_peer_addr = None
+        reaper_cur_pcb = 0
+        reaper_cur_peer_pcb = 0
         if reaper_fd_str is not None:
             if not reaper_dev or addr_to_pids.get(reaper_dev) != {self_pid}:
                 return "unknown"
             if reaper_name and "->" in reaper_name:
                 reaper_peer_addr = reaper_name.split("->", 1)[1].strip() or None
+            r_kind, _, r_pcb, r_peer_pcb = _inspect_macos_unix_stream_fd(self_pid, int(reaper_fd_str))
+            if r_kind != "connected" or r_pcb == 0 or r_peer_pcb == 0:
+                return "unknown"
+            if f"0x{r_pcb:x}" != reaper_dev.lower():
+                return "unknown"
+            reaper_cur_pcb = r_pcb
+            reaper_cur_peer_pcb = r_peer_pcb
+
+        # On macOS XNU, lsof -U reports accepted AF_UNIX server-side FDs with `n<sock_path>`
+        # (same name as the listening socket) and `d<server_dev>` equal to the client's `n->0x<server_dev>`.
+        # Separate the verified accepted reaper_sock FD by confirming mutual kernel PCB identity
+        # against the live reaper_sock FD so FD reuse between lsof and proc_pidfdinfo cannot slip past.
+        listener_entries = []
+        matched_reaper_accepted = 0
+        for fd_str, fd_dev, name in broker_fds:
+            if name != sock_path:
+                continue
+            if (
+                reaper_peer_addr is not None
+                and fd_dev == reaper_peer_addr
+                and fd_str
+                and fd_str.isdigit()
+            ):
+                if addr_to_pids.get(fd_dev) != {broker_pid}:
+                    return "busy"
+                fd_kind, _, b_pcb, b_peer_pcb = _inspect_macos_unix_stream_fd(broker_pid, int(fd_str))
+                if fd_kind == "listener":
+                    return "busy"
+                if (
+                    fd_kind != "connected"
+                    or b_pcb == 0
+                    or b_pcb != reaper_cur_peer_pcb
+                    or b_peer_pcb != reaper_cur_pcb
+                    or f"0x{b_pcb:x}" != fd_dev.lower()
+                ):
+                    return "unknown"
+                matched_reaper_accepted += 1
+                if matched_reaper_accepted > 1:
+                    return "busy"
+                continue
+            listener_entries.append((fd_str, fd_dev, name))
+
+        if len(listener_entries) == 0:
+            return "unknown"
+        if len(listener_entries) > 1:
+            return "busy"
 
         listener_fd_str = listener_entries[0][0] or ""
         if not listener_fd_str.isdigit():
@@ -1293,9 +1517,8 @@ def check_socket_idle(
         if qinfo is None:
             return "unknown"
 
-        matched_reaper_accepted = 0
         app_server_cache = {}
-        for _, fd_dev, name in broker_fds:
+        for fd_str, fd_dev, name in broker_fds:
             if name == sock_path:
                 continue
             if "->" in name:
@@ -1303,10 +1526,23 @@ def check_socket_idle(
                 if reaper_dev is not None and peer_addr == reaper_dev:
                     if (
                         not fd_dev
+                        or not fd_str
+                        or not fd_str.isdigit()
                         or addr_to_pids.get(fd_dev) != {broker_pid}
                         or (reaper_peer_addr is not None and fd_dev != reaper_peer_addr)
                     ):
                         return "busy"
+                    fd_kind, _, b_pcb, b_peer_pcb = _inspect_macos_unix_stream_fd(broker_pid, int(fd_str))
+                    if fd_kind == "listener":
+                        return "busy"
+                    if (
+                        fd_kind != "connected"
+                        or b_pcb == 0
+                        or b_pcb != reaper_cur_peer_pcb
+                        or b_peer_pcb != reaper_cur_pcb
+                        or f"0x{b_pcb:x}" != fd_dev.lower()
+                    ):
+                        return "unknown"
                     matched_reaper_accepted += 1
                     if matched_reaper_accepted > 1:
                         return "busy"
@@ -4630,6 +4866,29 @@ def apply_shutdown_candidate(
         if verified_sock is None:
             remove_pending_retirements(added_pending_keys, euid)
             return (False, f"rpc_failed:{conn_reason}")
+
+        # Verify connected-socket correlation BEFORE mutating broker.json in Phase 1 so an
+        # uncorrelated/busy socket never strips a live broker's PID. Retry once briefly on
+        # 'unknown' in case the broker event loop has not yet accepted our fresh connection.
+        pre_conn_sock = check_socket_idle(
+            sock_path,
+            broker_pid,
+            euid,
+            tree_pids=set(tree_start_keys.keys()),
+            reaper_sock=verified_sock,
+        )
+        if pre_conn_sock == "unknown":
+            time.sleep(0.05)
+            pre_conn_sock = check_socket_idle(
+                sock_path,
+                broker_pid,
+                euid,
+                tree_pids=set(tree_start_keys.keys()),
+                reaper_sock=verified_sock,
+            )
+        if pre_conn_sock != "idle":
+            remove_pending_retirements(added_pending_keys, euid)
+            return (False, f"skip_pre_phase1_connected_socket_{pre_conn_sock}")
 
         # Phase 1: durably neutralize stored pid -> null BEFORE sending broker/shutdown,
         # retaining endpoint and cleanup paths so no stale PID can ever survive interruption.

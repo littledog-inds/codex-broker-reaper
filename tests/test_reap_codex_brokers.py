@@ -342,10 +342,19 @@ class TestMacosLsofPeerCorrelation(unittest.TestCase):
             ]
         ).encode("utf-8")
         lsof_with_extra_client = lsof_only_reaper + b"\np100\nf18\nd0x333\nn->0x444\np555\nf9\nd0x444\nn->0x333\n"
+        def fake_inspect_reaper(pid, fd):
+            if pid == my_pid and fd == 42:
+                return ("connected", (0, 0), 0x222, 0x111)
+            if pid == 100 and fd == 17:
+                return ("connected", (0, 0), 0x111, 0x222)
+            if pid == 100 and fd == 15:
+                return ("listener", (0, 0), 0xAAA, 0)
+            return ("error", None, 0, 0)
+
         with mock.patch.object(reaper.platform, "system", return_value="Darwin"), mock.patch.object(
             reaper.os, "lstat", return_value=self._fake_sock_stat(501)
         ), mock.patch.object(reaper, "find_lsof", return_value="/usr/sbin/lsof"), mock.patch.object(
-            reaper, "get_macos_listener_qlen", return_value=(0, 0)
+            reaper, "_inspect_macos_unix_stream_fd", side_effect=fake_inspect_reaper
         ):
             with mock.patch.object(reaper.subprocess, "check_output", return_value=lsof_only_reaper):
                 self.assertEqual(
@@ -2226,7 +2235,7 @@ class TestLinuxPidfdEscalationAndCliGuards(unittest.TestCase):
         ), mock.patch.object(
             reaper, "has_protected_codex_descendant", return_value=(False, "none")
         ), mock.patch.object(
-            reaper, "check_socket_idle", side_effect=["idle", "busy"]
+            reaper, "check_socket_idle", side_effect=["idle", "idle", "busy"]
         ), mock.patch.object(
             reaper, "connect_and_verify_broker_socket", return_value=(fake_sock, "ok")
         ), mock.patch.object(
@@ -3128,6 +3137,220 @@ class TestLinuxPidfdEscalationAndCliGuards(unittest.TestCase):
             self.assertIn("replacement_still_names_old_sessionDir", reason)
             with open(rep_path, "rb") as f:
                 self.assertEqual(f.read(), rep_payload)
+
+    def test_macos_zombie_fallback_and_codesign_unlinked_exe_guard(self):
+        # macOS XNU proc_pidinfo(PROC_PIDTBSDINFO) returns None for zombies -> in-process sysctl kinfo_proc detects SZOMB.
+        with mock.patch.object(reaper.platform, "system", return_value="Darwin"), mock.patch.object(
+            reaper, "get_macos_bsd_status", return_value=None
+        ):
+            with mock.patch.object(reaper, "_get_macos_kinfo_pstat", return_value=reaper.MACOS_SZOMB):
+                self.assertTrue(reaper.is_zombie(2423))
+            with mock.patch.object(reaper, "_get_macos_kinfo_pstat", return_value=2):
+                self.assertFalse(reaper.is_zombie(4544))
+
+        # get_macos_proc_path must return None when proc_pidpath fails (never mask unlinked vnodes).
+        fake_lp = mock.MagicMock()
+        fake_lp.proc_pidpath.return_value = 0
+        with mock.patch.object(reaper, "_get_macos_libs", return_value=(fake_lp, None, None)):
+            self.assertIsNone(reaper.get_macos_proc_path(4544))
+
+        # KERN_PROCARGS2 exec_path extraction helper parses offset-4 launch path cleanly.
+        raw_pa2 = (1).to_bytes(4, byteorder=sys.byteorder, signed=True) + b"/Users/u/.local/bin/agy\x00\x00agy\x00"
+        self.assertEqual(reaper._parse_macos_procargs2_exec_path(raw_pa2), "/Users/u/.local/bin/agy")
+        self.assertIsNone(reaper._parse_macos_procargs2_exec_path(b"\x01\x00\x00\x00\x00"))
+
+        # Positively identified non-runtime unlinked binary (Steam ipcserver) passes has_live_claude_session.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(mock.patch.object(reaper, "get_process_argv", return_value=["/Applications/Steam/ipcserver"]))
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "get_process_env", return_value={"HOME": "/Users/u"}))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "_read_macos_procargs2_exec_path", return_value="/Applications/Steam/ipcserver"))
+            stack.enter_context(
+                mock.patch.object(
+                    reaper,
+                    "_get_macos_codesign_info",
+                    return_value=(reaper.MACOS_CS_VALID, "com.valvesoftware.steam", "MXGJJ98X76"),
+                )
+            )
+            self.assertEqual(reaper.has_live_claude_session(501, [(1968, 1, 501)]), (False, "none"))
+
+        # Unknown third-party signed runtime (e.g. Electron app running @anthropic-ai/claude-code) MUST veto!
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(
+                mock.patch.object(
+                    reaper,
+                    "get_process_argv",
+                    return_value=["/Applications/MyIDE.app/Contents/MacOS/MyIDE", "/opt/lib/@anthropic-ai/claude-code/cli.js"],
+                )
+            )
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "get_process_env", return_value={"ELECTRON_RUN_AS_NODE": "1"}))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(
+                mock.patch.object(
+                    reaper, "_read_macos_procargs2_exec_path", return_value="/Applications/MyIDE.app/Contents/MacOS/MyIDE"
+                )
+            )
+            stack.enter_context(
+                mock.patch.object(
+                    reaper,
+                    "_get_macos_codesign_info",
+                    return_value=(reaper.MACOS_CS_VALID, "com.example.myide", "ABCD123456"),
+                )
+            )
+            self.assertEqual(reaper.has_live_claude_session(501, [(9001, 1, 501)]), (True, "uninspectable_live_exe:9001"))
+
+        # Unlinked native Claude launched through a renamed symlink (Anthropic team/ident) MUST veto!
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(mock.patch.object(reaper, "get_process_argv", return_value=["/tmp/my-alias", "--chat"]))
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "get_process_env", return_value={"HOME": "/Users/u"}))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "_read_macos_procargs2_exec_path", return_value="/tmp/my-alias"))
+            stack.enter_context(
+                mock.patch.object(
+                    reaper,
+                    "_get_macos_codesign_info",
+                    return_value=(reaper.MACOS_CS_VALID, "com.anthropic.claude-code", reaper.MACOS_ANTHROPIC_TEAM_ID),
+                )
+            )
+            self.assertEqual(reaper.has_live_claude_session(501, [(81813, 1, 501)]), (True, "uninspectable_live_exe:81813"))
+
+        # Unlinked linker-signed/ad-hoc binary (no Team ID) MUST also fail closed.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(mock.patch.object(reaper, "get_process_argv", return_value=["/tmp/my-alias"]))
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "get_process_env", return_value={"HOME": "/Users/u"}))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "_read_macos_procargs2_exec_path", return_value="/tmp/my-alias"))
+            stack.enter_context(
+                mock.patch.object(
+                    reaper,
+                    "_get_macos_codesign_info",
+                    return_value=(reaper.MACOS_CS_VALID | reaper.MACOS_CS_LINKER_SIGNED, "custom-bin", None),
+                )
+            )
+            self.assertEqual(reaper.has_live_claude_session(501, [(7222, 1, 501)]), (True, "uninspectable_live_exe:7222"))
+
+    def test_macos_lsof_correlates_xnu_accepted_reaper_fd_and_pre_phase1_socket_check(self):
+        # Real XNU lsof reports the broker's accepted server FD with n<sock_path> and d<server_dev>
+        # matching reaper_sock's n->0x<server_dev>, verified by mutual live kernel PCB identity.
+        sock_path = "/tmp/cxc-live/broker.sock"
+        fake_sock = mock.MagicMock()
+        fake_sock.fileno.return_value = 7
+        my_pid = os.getpid()
+        lsof_xnu = (
+            f"p100\n"
+            f"f10\nd0x1000\nn{sock_path}\n"
+            f"f11\nd0x2000\nn{sock_path}\n"
+            f"p{my_pid}\n"
+            f"f7\nd0x3000\nn->0x2000\n"
+        ).encode("utf-8")
+
+        def fake_inspect_ok(pid, fd):
+            if pid == my_pid and fd == 7:
+                return ("connected", (0, 0), 0x3000, 0x2000)
+            if pid == 100 and fd == 10:
+                return ("listener", (0, 0), 0x1000, 0)
+            if pid == 100 and fd == 11:
+                return ("connected", (0, 0), 0x2000, 0x3000)
+            return ("error", None, 0, 0)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(mock.patch.object(reaper.os, "lstat", return_value=self._fake_sock_lstat(501)))
+            stack.enter_context(mock.patch.object(reaper, "find_lsof", return_value="/usr/sbin/lsof"))
+            stack.enter_context(mock.patch.object(reaper.subprocess, "check_output", return_value=lsof_xnu))
+            stack.enter_context(mock.patch.object(reaper, "_inspect_macos_unix_stream_fd", side_effect=fake_inspect_ok))
+            self.assertEqual(
+                reaper.check_socket_idle(sock_path, 100, 501, tree_pids={100}, reaper_sock=fake_sock),
+                "idle",
+            )
+
+        # If the accepted FD was closed/unreadable ('error') OR reused by another client (different PCB),
+        # check_socket_idle MUST fail closed with 'unknown' (NEVER 'idle').
+        def fake_inspect_closed(pid, fd):
+            if pid == my_pid and fd == 7:
+                return ("connected", (0, 0), 0x3000, 0x2000)
+            if pid == 100 and fd == 10:
+                return ("listener", (0, 0), 0x1000, 0)
+            return ("error", None, 0, 0)
+
+        def fake_inspect_reused_fd(pid, fd):
+            if pid == my_pid and fd == 7:
+                return ("connected", (0, 0), 0x3000, 0x2000)
+            if pid == 100 and fd == 10:
+                return ("listener", (0, 0), 0x1000, 0)
+            # Same FD number 11, but now accepted a different client (different PCB & peer PCB)!
+            if pid == 100 and fd == 11:
+                return ("connected", (0, 0), 0x9999, 0x8888)
+            return ("error", None, 0, 0)
+
+        for inspect_fn in (fake_inspect_closed, fake_inspect_reused_fd):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+                stack.enter_context(mock.patch.object(reaper.os, "lstat", return_value=self._fake_sock_lstat(501)))
+                stack.enter_context(mock.patch.object(reaper, "find_lsof", return_value="/usr/sbin/lsof"))
+                stack.enter_context(mock.patch.object(reaper.subprocess, "check_output", return_value=lsof_xnu))
+                stack.enter_context(mock.patch.object(reaper, "_inspect_macos_unix_stream_fd", side_effect=inspect_fn))
+                self.assertEqual(
+                    reaper.check_socket_idle(sock_path, 100, 501, tree_pids={100}, reaper_sock=fake_sock),
+                    "unknown",
+                )
+
+        # An extra accepted external client FD (n<sock_path>, unmatched device) must return busy.
+        lsof_xnu_ext = (
+            f"p100\n"
+            f"f10\nd0x1000\nn{sock_path}\n"
+            f"f11\nd0x2000\nn{sock_path}\n"
+            f"f12\nd0x4000\nn{sock_path}\n"
+            f"p{my_pid}\n"
+            f"f7\nd0x3000\nn->0x2000\n"
+        ).encode("utf-8")
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Darwin"))
+            stack.enter_context(mock.patch.object(reaper.os, "lstat", return_value=self._fake_sock_lstat(501)))
+            stack.enter_context(mock.patch.object(reaper, "find_lsof", return_value="/usr/sbin/lsof"))
+            stack.enter_context(mock.patch.object(reaper.subprocess, "check_output", return_value=lsof_xnu_ext))
+            stack.enter_context(mock.patch.object(reaper, "_inspect_macos_unix_stream_fd", side_effect=fake_inspect_ok))
+            self.assertEqual(
+                reaper.check_socket_idle(sock_path, 100, 501, tree_pids={100}, reaper_sock=fake_sock),
+                "busy",
+            )
+
+        # Pre-Phase-1 connected-socket failure must refuse BEFORE modifying broker.json.
+        pinned = [("/tmp/ws/broker.json", 99, 1, 2)]
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper, "_has_host_wide_pid_visibility", return_value=(True, "ok")))
+            stack.enter_context(mock.patch.object(reaper, "_get_process_pgid", return_value=100))
+            stack.enter_context(mock.patch.object(reaper, "list_pgid_survivors", return_value=(True, [], "ok")))
+            stack.enter_context(mock.patch.object(reaper, "discover_and_pin_broker_json", return_value=(True, list(pinned), "ok")))
+            stack.enter_context(mock.patch.object(reaper, "_verify_non_replaceable_dir_chain", return_value=(True, "ok")))
+            stack.enter_context(mock.patch.object(reaper.os, "lstat", return_value=self._fake_sock_lstat(1000)))
+            stack.enter_context(mock.patch.object(reaper, "close_pinned_broker_json"))
+            stack.enter_context(mock.patch.object(reaper, "record_pending_retirements", return_value=(True, set(), "ok")))
+            stack.enter_context(mock.patch.object(reaper, "remove_pending_retirements"))
+            stack.enter_context(mock.patch.object(reaper, "sample_tree_idle", return_value=("idle", {100: 1}, [(100, 1, 1000)])))
+            stack.enter_context(mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")))
+            stack.enter_context(mock.patch.object(reaper, "has_protected_codex_descendant", return_value=(False, "none")))
+            stack.enter_context(mock.patch.object(reaper, "check_socket_idle", side_effect=["idle", "busy"]))
+            stack.enter_context(mock.patch.object(reaper, "connect_and_verify_broker_socket", return_value=(fake_sock, "ok")))
+            retire_mock = stack.enter_context(mock.patch.object(reaper, "_retire_pinned_records"))
+            ok, detail = reaper.apply_shutdown_candidate(
+                100, 1, ["node", "broker.mjs", "serve"], "unix:/tmp/b.sock", "/tmp/b.sock", {100: 1}, 1000, False, 0.1
+            )
+            self.assertFalse(ok)
+            self.assertEqual(detail, "skip_pre_phase1_connected_socket_busy")
+            retire_mock.assert_not_called()
 
 
 if __name__ == "__main__":
