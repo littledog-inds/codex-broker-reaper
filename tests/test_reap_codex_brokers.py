@@ -2379,10 +2379,80 @@ class TestLinuxPidfdEscalationAndCliGuards(unittest.TestCase):
             reaper, "get_process_exe_path", return_value=None
         ), mock.patch.object(reaper, "is_pid_live", return_value=True), mock.patch.object(
             reaper, "is_zombie", return_value=False
-        ), mock.patch.object(reaper, "is_linux_kthread", return_value=False):
+        ), mock.patch.object(reaper, "is_linux_kthread", return_value=False), mock.patch.object(
+            reaper, "_is_linux_non_dumpable_system_proc", return_value=False
+        ):
             blocked, reason = reaper.has_live_claude_session(1000, [(777, 1, 1000)])
             self.assertTrue(blocked)
             self.assertEqual(reason, "uninspectable_live_exe:777")
+
+    def test_linux_non_dumpable_systemd_user_exempt_only_authoritative_manager_and_pam(self):
+        edges = [(353, 1, 1000), (355, 353, 1000)]
+        comms = {353: "systemd", 355: "(sd-pam)"}
+
+        def fake_open(path, mode="r", *args, **kwargs):
+            if path == "/proc/353/cmdline":
+                return io.BytesIO(b"/usr/lib/systemd/systemd\x00--user\x00--deserialize=12\x00")
+            if path == "/proc/355/cmdline":
+                # Padded NUL cmdline as written by systemd's (sd-pam) title rewrite.
+                return io.BytesIO(b"(sd-pam)\x00\x00\x00\x00")
+            if path in ("/proc/353/cgroup", "/proc/355/cgroup"):
+                return io.StringIO("0::/user.slice/user-1000.slice/user@1000.service/init.scope\n")
+            if path == "/proc/999/cmdline":
+                return io.BytesIO(b"/usr/lib/systemd/systemd\x00--user\x00")
+            if path == "/proc/999/cgroup":
+                # Nested delegated cgroup with matching suffix must NOT pass exact cgroup v2 check.
+                return io.StringIO(
+                    "0::/user.slice/user-1000.slice/user@1000.service/app.slice/user@1000.service/init.scope\n"
+                )
+            if path == "/proc/400/cmdline":
+                return io.BytesIO(b"/usr/local/bin/my-launcher\x00--chat\x00")
+            if path == "/proc/400/cgroup":
+                return io.StringIO("0::/user.slice/user-1000.slice/user@1000.service/app.slice/foo.service\n")
+            raise FileNotFoundError(path)
+
+        # Authoritative MainPID=353 + exact init.scope + NUL-padded (sd-pam) pass cleanly.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Linux"))
+            stack.enter_context(mock.patch.object(reaper, "_get_linux_systemd_user_main_pid", return_value=353))
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "is_linux_kthread", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "_read_linux_proc_comm", side_effect=lambda p: comms.get(p)))
+            stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+            blocked, reason = reaper.has_live_claude_session(1000, edges)
+            self.assertFalse(blocked, reason)
+            self.assertEqual(reason, "none")
+
+        # Non-MainPID spoof (even in nested matching suffix cgroup) and unknown process fail closed.
+        for bad_pid in (999, 400):
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Linux"))
+                stack.enter_context(mock.patch.object(reaper, "_get_linux_systemd_user_main_pid", return_value=353))
+                stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+                stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+                stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+                stack.enter_context(mock.patch.object(reaper, "is_linux_kthread", return_value=False))
+                stack.enter_context(mock.patch.object(reaper, "_read_linux_proc_comm", return_value="systemd"))
+                stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+                blocked, reason = reaper.has_live_claude_session(1000, [(bad_pid, 1, 1000)])
+                self.assertTrue(blocked)
+                self.assertEqual(reason, f"uninspectable_live_exe:{bad_pid}")
+
+        # Unavailable MainPID (None) must also fail closed for PID 353.
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(reaper.platform, "system", return_value="Linux"))
+            stack.enter_context(mock.patch.object(reaper, "_get_linux_systemd_user_main_pid", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "get_process_exe_path", return_value=None))
+            stack.enter_context(mock.patch.object(reaper, "is_pid_live", return_value=True))
+            stack.enter_context(mock.patch.object(reaper, "is_zombie", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "is_linux_kthread", return_value=False))
+            stack.enter_context(mock.patch.object(reaper, "_read_linux_proc_comm", side_effect=lambda p: comms.get(p)))
+            stack.enter_context(mock.patch("builtins.open", side_effect=fake_open))
+            blocked, reason = reaper.has_live_claude_session(1000, [(353, 1, 1000)])
+            self.assertTrue(blocked)
+            self.assertEqual(reason, "uninspectable_live_exe:353")
 
     def test_apply_requires_host_wide_pid_visibility_on_linux(self):
         with mock.patch.object(reaper.platform, "system", return_value="Linux"), mock.patch.object(

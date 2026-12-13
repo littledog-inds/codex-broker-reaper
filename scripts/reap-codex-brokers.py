@@ -783,8 +783,100 @@ def is_claude_session_argv(argv, pid: int, exe_path=None) -> bool:
     return False
 
 
+_SYSTEMD_USER_BINARIES = frozenset({"/usr/lib/systemd/systemd", "/lib/systemd/systemd"})
+
+
+def _read_linux_proc_comm(pid: int):
+    try:
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _linux_proc_in_user_init_scope(pid: int, euid: int) -> bool:
+    """Return True if /proc/<pid>/cgroup v2 places pid in exact systemd user@<euid>.service/init.scope."""
+    expected = f"0::/user.slice/user-{euid}.slice/user@{euid}.service/init.scope"
+    try:
+        with open(f"/proc/{pid}/cgroup", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.rstrip("\n") == expected:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _get_linux_systemd_user_main_pid(euid: int):
+    """Return authoritative MainPID for systemd user@<euid>.service, or None if unavailable."""
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return None
+    try:
+        res = subprocess.run(
+            [systemctl, "show", "-p", "MainPID", "--value", f"user@{euid}.service"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if res.returncode != 0:
+        return None
+    val = res.stdout.strip()
+    if val.isdigit():
+        mpid = int(val)
+        return mpid if mpid > 1 else None
+    return None
+
+
+def _is_linux_systemd_user_manager(pid: int, ppid: int, argv, euid: int, main_pid) -> bool:
+    return (
+        main_pid is not None
+        and pid == main_pid
+        and ppid == 1
+        and bool(argv)
+        and argv[0] in _SYSTEMD_USER_BINARIES
+        and "--user" in argv[1:]
+        and _read_linux_proc_comm(pid) == "systemd"
+        and _linux_proc_in_user_init_scope(pid, euid)
+    )
+
+
+def _is_linux_non_dumpable_system_proc(
+    pid: int, ppid: int, argv: list, euid: int, ppid_map: dict, main_pid
+) -> bool:
+    """Return True only for systemd's verified user@<euid>.service manager or its (sd-pam) worker.
+
+    On systemd Linux hosts, `systemd --user` and its `(sd-pam)` worker run under the user's UID with
+    PR_SET_DUMPABLE=0 / elevated capabilities from user@.service, making `/proc/<pid>/exe` return
+    EACCES. Verifying PID against systemd's authoritative `MainPID` and exact cgroup v2 `init.scope`
+    prevents false-positive `uninspectable_live_exe` vetoes while keeping all other processes fail-closed.
+    """
+    if platform.system() != "Linux":
+        return False
+    if _is_linux_systemd_user_manager(pid, ppid, argv, euid, main_pid):
+        return True
+    if (
+        bool(argv)
+        and argv[0] == "(sd-pam)"
+        and all(tok == "" for tok in argv[1:])
+        and _read_linux_proc_comm(pid) == "(sd-pam)"
+        and _linux_proc_in_user_init_scope(pid, euid)
+        and ppid in ppid_map
+    ):
+        parent_argv = get_process_argv(ppid)
+        if _is_linux_systemd_user_manager(ppid, ppid_map[ppid], parent_argv, euid, main_pid):
+            return True
+    return False
+
+
 def has_live_claude_session(euid: int, edges: list) -> tuple:
-    for pid, _, uid in edges:
+    edges = list(edges)
+    ppid_map = {pid: ppid for pid, ppid, _ in edges}
+    systemd_main_pid_loaded = False
+    systemd_main_pid = None
+    for pid, ppid, uid in edges:
         if uid != euid:
             continue
         argv = get_process_argv(pid)
@@ -796,7 +888,12 @@ def has_live_claude_session(euid: int, edges: list) -> tuple:
         if not exe_path:
             if not is_pid_live(pid) or is_zombie(pid) or is_linux_kthread(pid):
                 continue
-            return (True, f"uninspectable_live_exe:{pid}")
+            if platform.system() == "Linux" and not systemd_main_pid_loaded:
+                systemd_main_pid = _get_linux_systemd_user_main_pid(euid)
+                systemd_main_pid_loaded = True
+            if not _is_linux_non_dumpable_system_proc(pid, ppid, argv, euid, ppid_map, systemd_main_pid):
+                return (True, f"uninspectable_live_exe:{pid}")
+            exe_path = ""
         if is_claude_session_argv(argv, pid, exe_path=exe_path):
             return (True, f"live_claude_pid:{pid}")
     return (False, "none")

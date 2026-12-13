@@ -61,7 +61,7 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 | Platform | Scheduler | Mode | Status | Tracking |
 | --- | --- | --- | --- | --- |
 | **macOS** | `LaunchAgent` (`com.local.codex-broker-reaper`) | **Report-only** detector & scheduled monitor | Verified live on Apple Silicon macOS | [#4](https://github.com/littledog-inds/codex-broker-reaper/issues/4) |
-| **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Draft — needs live test against a leaked Linux broker | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
+| **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Verified live on Ubuntu 26.04 (WSL2 `systemd --user`) | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
 | **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Draft — PS 5.1 & 7 dry-run verified | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
 | **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Available (`--apply --best-effort-shutdown`; Linux-only `--force-kill`, host PID namespace required) | Verified (unit tests) | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
 | **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint, zizmor | Active | Enabled (`ci.yml`) | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
@@ -109,7 +109,7 @@ launchctl list | grep codex-broker-reaper
 ./macos/uninstall.sh
 ```
 
-### Linux / WSL (`systemd --user` timer, draft — report-only)
+### Linux / WSL (`systemd --user` timer, report-only every 30 minutes)
 
 ```bash
 ./linux/install.sh

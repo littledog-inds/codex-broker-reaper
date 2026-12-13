@@ -11,9 +11,12 @@ if [ -e "${UNIT_DIR}/${TIMER_UNIT}" ] || [ -e "${UNIT_DIR}/${SERVICE_UNIT}" ]; t
   if systemctl --user list-unit-files "${TIMER_UNIT}" --no-legend 2>/dev/null | grep -q "${TIMER_UNIT}"; then
     systemctl --user disable --now "${TIMER_UNIT}"
   fi
-  if systemctl --user is-active --quiet "${SERVICE_UNIT}" 2>/dev/null; then
-    systemctl --user stop "${SERVICE_UNIT}"
-  fi
+  SVC_STATE="$(systemctl --user is-active "${SERVICE_UNIT}" 2>/dev/null || true)"
+  case "${SVC_STATE}" in
+    active|activating|reloading|deactivating)
+      systemctl --user stop "${SERVICE_UNIT}"
+      ;;
+  esac
 fi
 
 rm -f \

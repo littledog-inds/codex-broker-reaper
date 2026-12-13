@@ -1,5 +1,5 @@
 [Unit]
-Description=Reap or report stale detached openai-codex app-server-broker.mjs processes
+Description=Report stale detached openai-codex app-server-broker.mjs processes
 
 [Service]
 Type=oneshot
