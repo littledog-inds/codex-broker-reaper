@@ -63,7 +63,7 @@ This leak is widely reported in [`openai/codex-plugin-cc`](https://github.com/op
 | **macOS** | `LaunchAgent` (`com.local.codex-broker-reaper`) | **Report-only** detector & scheduled monitor | Verified live on Apple Silicon macOS | [#4](https://github.com/littledog-inds/codex-broker-reaper/issues/4) |
 | **Linux / WSL** | `systemd --user` timer (`codex-broker-reaper.timer`) | **Report-only** detector & scheduled monitor | Verified live on Ubuntu 26.04 (WSL2 `systemd --user`) | [#1](https://github.com/littledog-inds/codex-broker-reaper/issues/1) |
 | **Windows** | PowerShell + per-user Task Scheduler (`CodexBrokerReaper-<SID>`) | **Report-only** detector & scheduled monitor | Verified live on Windows (PS 5.1 & PS 7) | [#2](https://github.com/littledog-inds/codex-broker-reaper/issues/2) |
-| **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Available (`--apply --best-effort-shutdown`; Linux-only `--force-kill`, host PID namespace required) | Verified (unit tests) | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
+| **Opt-in `--apply`** | Safe shutdown + workspace `broker.json` retirement | Available (`--apply --best-effort-shutdown`; Linux-only `--force-kill`, host PID namespace required) | Verified live on Apple Silicon macOS + unit tests | [#5](https://github.com/littledog-inds/codex-broker-reaper/issues/5) |
 | **CI** | Python, ShellCheck, PSScriptAnalyzer, actionlint, zizmor | Active | Enabled (`ci.yml`) | [#3](https://github.com/littledog-inds/codex-broker-reaper/issues/3) |
 
 ## Safety guards (fail-closed)
