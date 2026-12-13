@@ -1299,46 +1299,52 @@ class TestBrokerJsonRetirement(unittest.TestCase):
                     self.assertEqual((retired, pending, errs), (1, 0, []))
 
                 # Atomic replacement at live pathname that STILL names dead PID must retain recovery error!
+                # Hold an open FD to the original inode so ext4/tmpfs cannot recycle st_old.st_ino
+                # into bj_copy across repeated os.replace() calls.
                 with open(bj, "wb") as f:
                     f.write(orig_bytes)
                 st_old = os.lstat(bj)
-                rec_ok, _, rec_err = reaper.record_pending_retirements(
-                    [(bj, -1, st_old.st_dev, st_old.st_ino, rec_obj, orig_bytes, p1_bytes, p2_bytes)],
-                    4242,
-                    sample_sk,
-                    endpoint,
-                    euid,
-                )
-                self.assertTrue(rec_ok, rec_err)
-                bj_copy = os.path.join(os.path.dirname(bj), "broker.json.copy")
-                with open(bj_copy, "wb") as f:
-                    f.write(orig_bytes)
-                os.replace(bj_copy, bj)  # new inode, still contains dead PID 4242
-                with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
-                    reaper, "list_all_process_edges", return_value=([], False)
-                ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
-                    retired, pending, errs = reaper.reconcile_pending_retirements(euid)
-                    self.assertEqual((retired, pending), (0, 1))
-                    self.assertTrue(any("replacement_still_names_dead_pid:4242" in e for e in errs))
-                # Atomic replacement with float PID (4242.0) or old Phase-1 endpoint must also retain intent!
-                with open(bj_copy, "w", encoding="utf-8") as f:
-                    f.write('{"pid":4242.0,"endpoint":"unix:/tmp/other.sock"}\n')
-                os.replace(bj_copy, bj)
-                with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
-                    reaper, "list_all_process_edges", return_value=([], False)
-                ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
-                    retired, pending, errs = reaper.reconcile_pending_retirements(euid)
-                    self.assertEqual((retired, pending), (0, 1))
-                    self.assertTrue(any("replacement_still_names_dead_pid:4242" in e for e in errs))
-                with open(bj_copy, "wb") as f:
-                    f.write(p1_bytes)
-                os.replace(bj_copy, bj)
-                with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
-                    reaper, "list_all_process_edges", return_value=([], False)
-                ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
-                    retired, pending, errs = reaper.reconcile_pending_retirements(euid)
-                    self.assertEqual((retired, pending), (0, 1))
-                    self.assertTrue(any("replacement_still_names_old_endpoint:" in e for e in errs))
+                orig_hold_fd = os.open(bj, os.O_RDONLY)
+                try:
+                    rec_ok, _, rec_err = reaper.record_pending_retirements(
+                        [(bj, -1, st_old.st_dev, st_old.st_ino, rec_obj, orig_bytes, p1_bytes, p2_bytes)],
+                        4242,
+                        sample_sk,
+                        endpoint,
+                        euid,
+                    )
+                    self.assertTrue(rec_ok, rec_err)
+                    bj_copy = os.path.join(os.path.dirname(bj), "broker.json.copy")
+                    with open(bj_copy, "wb") as f:
+                        f.write(orig_bytes)
+                    os.replace(bj_copy, bj)  # new inode, still contains dead PID 4242
+                    with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
+                        reaper, "list_all_process_edges", return_value=([], False)
+                    ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
+                        retired, pending, errs = reaper.reconcile_pending_retirements(euid)
+                        self.assertEqual((retired, pending), (0, 1))
+                        self.assertTrue(any("replacement_still_names_dead_pid:4242" in e for e in errs))
+                    # Atomic replacement with float PID (4242.0) or old Phase-1 endpoint must also retain intent!
+                    with open(bj_copy, "w", encoding="utf-8") as f:
+                        f.write('{"pid":4242.0,"endpoint":"unix:/tmp/other.sock"}\n')
+                    os.replace(bj_copy, bj)
+                    with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
+                        reaper, "list_all_process_edges", return_value=([], False)
+                    ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
+                        retired, pending, errs = reaper.reconcile_pending_retirements(euid)
+                        self.assertEqual((retired, pending), (0, 1))
+                        self.assertTrue(any("replacement_still_names_dead_pid:4242" in e for e in errs))
+                    with open(bj_copy, "wb") as f:
+                        f.write(p1_bytes)
+                    os.replace(bj_copy, bj)
+                    with mock.patch.object(reaper, "classify_member_state", return_value="gone"), mock.patch.object(
+                        reaper, "list_all_process_edges", return_value=([], False)
+                    ), mock.patch.object(reaper, "has_live_claude_session", return_value=(False, "none")):
+                        retired, pending, errs = reaper.reconcile_pending_retirements(euid)
+                        self.assertEqual((retired, pending), (0, 1))
+                        self.assertTrue(any("replacement_still_names_old_endpoint:" in e for e in errs))
+                finally:
+                    os.close(orig_hold_fd)
                 # Restore neutralized record to verify clean end state.
                 with open(bj, "wb") as f:
                     f.write(p2_bytes)
@@ -2683,7 +2689,7 @@ class TestLinuxPidfdEscalationAndCliGuards(unittest.TestCase):
             return fd
 
         with mock.patch.object(reaper, "_verify_dir_fd_non_replaceable"), mock.patch.object(
-            reaper, "_open_trusted_dir_step", side_effect=fake_step
+            reaper, "_open_verified_dir_step", side_effect=fake_step
         ), mock.patch.object(reaper.os, "mkdir"), mock.patch.object(
             reaper.os, "fstat", return_value=os.stat_result((stat.S_IFDIR | 0o700, 1, 1, 1, os.geteuid(), 0, 0, 0, 0, 0))
         ), mock.patch.object(reaper.os, "fchmod", side_effect=OSError("EIO")), mock.patch.object(

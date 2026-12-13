@@ -2342,7 +2342,7 @@ def _verify_dir_fd_non_replaceable(fd: int, euid: int, label: str, allow_root_st
     _verify_fd_no_macos_acl(fd, label)
 
 
-def _open_trusted_dir_step(
+def _open_verified_dir_step(
     parent_fd: int,
     comp: str,
     euid: int,
@@ -2413,10 +2413,10 @@ def _open_trusted_dir_step(
         raise
 
 
-def _open_trusted_dir_chain_fd(
+def _open_verified_dir_path_fd(
     dir_path: str,
     euid: int,
-    require_private_leaf: bool = False,
+    require_owner_only_leaf: bool = False,
     allow_sticky_leaf: bool = False,
     _depth_limit: int = 16,
     return_missing_ancestor: bool = False,
@@ -2446,7 +2446,7 @@ def _open_trusted_dir_chain_fd(
             built = f"{built}/{comp}"
             is_leaf = idx == len(parts) - 1
             try:
-                next_fd = _open_trusted_dir_step(
+                next_fd = _open_verified_dir_step(
                     cur_fd,
                     comp,
                     euid,
@@ -2463,7 +2463,7 @@ def _open_trusted_dir_chain_fd(
                 raise
             os.close(cur_fd)
             cur_fd = next_fd
-        if require_private_leaf:
+        if require_owner_only_leaf:
             lst = os.fstat(cur_fd)
             if lst.st_uid != euid or (lst.st_mode & 0o077):
                 os.close(cur_fd)
@@ -2485,15 +2485,15 @@ def _open_trusted_dir_chain_fd(
 def _verify_non_replaceable_dir_chain(
     dir_path: str,
     euid: int,
-    require_private_leaf: bool = False,
+    require_owner_only_leaf: bool = False,
     allow_sticky_leaf: bool = False,
     _depth_limit: int = 16,
 ) -> tuple:
     """Walk dir_path from '/' using O_DIRECTORY|O_NOFOLLOW FDs and verify no other user can replace entries."""
-    ok, dir_fd, reason = _open_trusted_dir_chain_fd(
+    ok, dir_fd, reason = _open_verified_dir_path_fd(
         dir_path,
         euid,
-        require_private_leaf=require_private_leaf,
+        require_owner_only_leaf=require_owner_only_leaf,
         allow_sticky_leaf=allow_sticky_leaf,
         _depth_limit=_depth_limit,
     )
@@ -2530,7 +2530,7 @@ def _ensure_state_dir_durable(dir_path: str) -> None:
             next_fd = -1
             try:
                 try:
-                    next_fd = _open_trusted_dir_step(
+                    next_fd = _open_verified_dir_step(
                         cur_fd,
                         comp,
                         euid,
@@ -2545,7 +2545,7 @@ def _ensure_state_dir_durable(dir_path: str) -> None:
                         created = True
                     except FileExistsError:
                         pass
-                    next_fd = _open_trusted_dir_step(
+                    next_fd = _open_verified_dir_step(
                         cur_fd, comp, euid, built, allow_root_sticky=False
                     )
                     nst = os.fstat(next_fd)
@@ -2807,7 +2807,7 @@ def _original_socket_still_present(
     if os.name == "posix":
         sdir = os.path.dirname(sock_path)
         sname = os.path.basename(sock_path)
-        s_ok, s_fd, s_reason = _open_trusted_dir_chain_fd(sdir, euid, return_missing_ancestor=True)
+        s_ok, s_fd, s_reason = _open_verified_dir_path_fd(sdir, euid, return_missing_ancestor=True)
         if s_fd is None or (not s_ok and s_reason != "missing_under_trusted_ancestor"):
             if s_fd is not None:
                 try:
@@ -3308,7 +3308,7 @@ def reconcile_pending_retirements(euid: int) -> tuple:
                 # before any replay lookup, write, or sync so writable/replaceable dirs cannot trick replay.
                 ws_dir = os.path.dirname(bj_path)
                 bj_name = os.path.basename(bj_path)
-                ws_ok, ws_fd, ws_reason = _open_trusted_dir_chain_fd(
+                ws_ok, ws_fd, ws_reason = _open_verified_dir_path_fd(
                     ws_dir, euid, return_missing_ancestor=True
                 )
                 if not ws_ok:
