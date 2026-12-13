@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Draft Linux installer (report-only systemd --user timer).
+# Linux installer (report-only systemd --user timer).
 if [ "$#" -ne 0 ]; then
   echo "Usage: $0" >&2
   exit 2
@@ -59,6 +59,7 @@ SYSTEMD_SS_DIR="${SS_DIR//\\/\\\\}"
 SYSTEMD_SS_DIR="${SYSTEMD_SS_DIR//%/%%}"
 
 TMP_SERVICE="$(mktemp "${UNIT_DIR}/codex-broker-reaper.service.XXXXXX")"
+trap 'rm -f "${TMP_SERVICE:-}"' EXIT
 cat > "${TMP_SERVICE}" <<EOF
 [Unit]
 Description=Report stale detached openai-codex app-server-broker.mjs processes
@@ -68,7 +69,9 @@ Type=oneshot
 Environment="PATH=${SYSTEMD_SS_DIR}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStart="${SYSTEMD_PYTHON}" %h/.local/bin/reap-codex-brokers.py
 EOF
+chmod 644 "${TMP_SERVICE}"
 mv -f "${TMP_SERVICE}" "${UNIT_DIR}/codex-broker-reaper.service"
+TMP_SERVICE=""
 
 install -m 644 "${REPO_ROOT}/linux/codex-broker-reaper.timer" "${UNIT_DIR}/codex-broker-reaper.timer"
 
